@@ -1,0 +1,160 @@
+version: 2.1
+parameters:
+  run_iron_env_1321:
+    type: boolean
+    default: false
+workflows:
+  neutral-single-phone:
+    when:
+      and:
+        - << pipeline.parameters.run_iron_env_1321 >>
+        - equal: ["api", << pipeline.trigger.type >>]
+        - equal: ["main", << pipeline.git.branch >>]
+        - equal: ["refs/heads/main", << pipeline.config.ref >>]
+    jobs:
+      - authorize-single-env-probe:
+          type: approval
+      - neutral-phone:
+          requires: [authorize-single-env-probe]
+jobs:
+  neutral-phone:
+    macos:
+      xcode: "26.6"
+    resource_class: m4pro.medium
+    parallelism: 1
+    steps:
+      - run:
+          name: Exact Apple environment and synthetic executable; no product or checkout
+          no_output_timeout: 13m
+          shell: /bin/bash -eo pipefail
+          command: |
+            exec /usr/bin/python3 -I -B -c '
+            import json, os, platform, re, signal, subprocess, sys, tempfile, time, uuid
+            from pathlib import Path
+
+            PROFILE = "r1321-b26-apple-env-v1"
+            RT = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+            TYPE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+            SWIFT = """import Foundation
+            import Photos
+            #if targetEnvironment(simulator) && arch(arm64)
+            let os = ProcessInfo.processInfo.operatingSystemVersion
+            let colors = Data([37, 23, 128, 255])
+            guard os.majorVersion == 26 && os.minorVersion == 5 &&
+                  colors.reduce(0, { $0 + Int($1) }) == 443 &&
+                  PHAssetMediaType.image.rawValue == 1 else { exit(19) }
+            print("NEUTRAL_26_5_443")
+            #else
+            #error("arm64 simulator required")
+            #endif
+            """
+            class Stop(Exception):
+                pass
+
+            def require(ok):
+                if not ok:
+                    raise Stop("mismatch")
+
+            def system(args, seconds):
+                # Nothing from arbitrary vendor output is emitted in logs.
+                p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, start_new_session=True,
+                                     env={k: os.environ[k] for k in ("PATH","HOME","TMPDIR","DEVELOPER_DIR","LANG","LC_ALL")
+                                          if k in os.environ})
+                try:
+                    out, _ = p.communicate(timeout=seconds)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    p.wait(timeout=3)
+                    raise Stop("timeout")
+                if p.returncode:
+                    raise Stop("tool_failure")
+                return out.decode("utf-8").strip()
+
+            def probe(run=system, clock=time.monotonic, machine=platform.machine):
+                start = clock()
+                end = start + 690
+                uid = None
+                seen = []
+                active = "host"
+                outcome = "ok"
+                def call(args, cap):
+                    remain = min(cap, end - clock())
+                    if remain <= 0:
+                        raise Stop("deadline")
+                    return run(args, remain)
+                def sim(args, cap):
+                    return call(["xcrun", "simctl"] + args, cap)
+                try:
+                    require(machine() == "arm64")
+                    require(call(["xcodebuild","-version"], 20).splitlines() ==
+                            ["Xcode 26.6","Build version 17F113"])
+                    sdk = ["xcrun","--sdk","iphonesimulator"]
+                    require(call(sdk + ["--show-sdk-version"], 20) == "26.5")
+                    sdkpath = call(sdk + ["--show-sdk-path"], 20)
+                    require(os.path.isabs(sdkpath))
+                    swift = call(["xcrun","swiftc","--version"], 20)
+                    require(re.search(r"(?m)^Apple Swift version 6\.3\.3(?=\s|$)", swift))
+                    seen.append(active)
+                    active = "availability"
+                    rt = [r for r in json.loads(sim(["list","runtimes","-j"], 20))["runtimes"]
+                          if r.get("identifier") == RT and r.get("version") == "26.5" and r.get("isAvailable") is True]
+                    device = [d for d in json.loads(sim(["list","devicetypes","-j"], 20))["devicetypes"]
+                              if d.get("identifier") == TYPE and d.get("name") == "iPhone 17 Pro"]
+                    require(len(rt) == len(device) == 1)
+                    seen.append(active)
+                    with tempfile.TemporaryDirectory(prefix="envcheck-") as tmp:
+                        src = Path(tmp)/"Probe.swift"
+                        exe = Path(tmp)/"NeutralProbe"
+                        src.write_text(SWIFT, encoding="utf-8")
+                        active = "compile"
+                        call(sdk + ["swiftc","-sdk",sdkpath,"-target","arm64-apple-ios26.5-simulator",
+                                    str(src),"-o",str(exe)], 100)
+                        require(exe.is_file() and exe.stat().st_size > 0)
+                        seen.append(active)
+                        active = "create"
+                        raw = sim(["create","NeutralProbe-" + uuid.uuid4().hex[:10],TYPE,RT], 30)
+                        require(re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", raw))
+                        uid = raw
+                        seen.append(active)
+                        active = "boot"
+                        sim(["boot",uid], 35)
+                        sim(["bootstatus",uid], 400)
+                        devices = json.loads(sim(["list","devices","-j"],15))["devices"].get(RT, [])
+                        require(sum(d.get("udid") == uid and d.get("state") == "Booted"
+                                    and d.get("deviceTypeIdentifier") == TYPE for d in devices) == 1)
+                        seen.append(active)
+                        active = "execute"
+                        require(sim(["spawn",uid,str(exe)], 30) == "NEUTRAL_26_5_443")
+                        seen.append(active)
+                except Stop as e:
+                    outcome = str(e)
+                except Exception:
+                    outcome = "probe_failure"
+                finally:
+                    if uid is not None:
+                        # A failed boot may leave an unbooted device. Require deletion;
+                        # shutdown is best-effort. Never act on another device.
+                        try:
+                            run(["xcrun","simctl","shutdown",uid], 12)
+                        except Exception:
+                            pass
+                        try:
+                            run(["xcrun","simctl","delete",uid], 12)
+                            seen.append("clean")
+                        except Exception:
+                            if outcome == "ok":
+                                active, outcome = "clean", "cleanup_failed"
+                    passed = outcome == "ok" and seen == ["host","availability","compile","create","boot","execute","clean"]
+                    result = dict(profile=PROFILE, kind="environment_only", product_loaded=False,
+                                  product_tests=0, passed=passed, completed=seen, stopped=None if passed else active,
+                                  outcome=outcome, seconds=round(max(0,clock()-start),1))
+                    print(json.dumps(result, sort_keys=True), flush=True)
+                return 0 if passed else 1
+
+            if __name__ == "__main__":
+                sys.exit(probe())
+            '
